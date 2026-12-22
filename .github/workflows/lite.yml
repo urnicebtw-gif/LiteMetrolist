@@ -1,0 +1,56 @@
+name: Build Lite Metrolist
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: MetrolistGroup/Metrolist
+          submodules: recursive
+      - name: Strip animations and Material You
+        run: |
+          cat > /tmp/patch.py <<'PY'
+          def sub(path, old, new):
+              text = open(path).read()
+              assert text.count(old) == 1, f"Metrolist code changed: {old!r} in {path}"
+              open(path, "w").write(text.replace(old, new))
+          base = "androidApp/src/main/kotlin/com/metrolist/android/"
+          main = base + "MainActivity.kt"
+          sub(main, "    private fun showContent() {\n", """    @OptIn(androidx.compose.ui.InternalComposeUiApi::class)
+              private fun showContent() {
+                  androidx.compose.ui.platform.WindowRecomposerPolicy.setFactory { root ->
+                      root.createLifecycleAwareWindowRecomposer(object : androidx.compose.ui.MotionDurationScale {
+                          override val scaleFactor = 0f
+                      })
+                  }
+          """)
+          sub(main, "package com.metrolist.android\n", "package com.metrolist.android\n\nimport androidx.compose.ui.platform.createLifecycleAwareWindowRecomposer\n")
+          sub(base + "ui/MetrolistApp.kt", "val materialYouEnabled = Settings.shared.materialYouEnabled", "val materialYouEnabled = false")
+          PY
+          python3 /tmp/patch.py
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: android-actions/setup-android@v3
+      - name: Build
+        run: |
+          sed -i '/^org.gradle.java.home=/d' gradle.properties
+          chmod +x gradlew
+          ./gradlew :androidApp:assembleFossRelease --no-daemon
+      - name: Sign
+        run: |
+          keytool -genkeypair -keystore k.jks -storepass android -keypass android -alias k -keyalg RSA -validity 10000 -dname CN=lite
+          tool=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/apksigner
+          mkdir out
+          for apk in $(find androidApp/build/outputs -name '*.apk'); do
+            $tool sign --ks k.jks --ks-pass pass:android --out out/lite-$(basename $apk) $apk
+          done
+          ls out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lite-metrolist
+          path: out/*.apk
+          if-no-files-found: error
